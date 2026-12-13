@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.3.1
+
+- Added the plugin image (the cliffhanger hero poster) shown on Dashboard > Plugins. Future zips carry thumb.jpg and set "imagePath" in meta.json.
+
 ## 0.1.3.0
 
 - Per-user bookmarks. Each user has their own place in the serials, and only that user's own playback (to the played-at percentage) moves it.

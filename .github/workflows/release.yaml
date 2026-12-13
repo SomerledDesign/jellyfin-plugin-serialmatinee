@@ -32,6 +32,9 @@ jobs:
         with:
           dotnet-target: "net10.0"
 
+      - name: Mark the image for the installed plugin list (imagePath in meta.json)
+        run: python3 tools/set-imagepath.py "${{ steps.jprm.outputs.artifact }}"
+
       - name: Checksums
         run: |
           f="${{ steps.jprm.outputs.artifact }}"
