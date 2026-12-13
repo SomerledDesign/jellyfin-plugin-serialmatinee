@@ -1,3 +1,4 @@
+using System.Collections.Generic;
 using MediaBrowser.Model.Plugins;
 
 namespace Jellyfin.Plugin.SerialMatinee.Configuration;
@@ -21,6 +22,15 @@ public class PluginConfiguration : BasePluginConfiguration
     /// <summary>A chapter counts as played once playback stops at or past this percentage.</summary>
     public int i32PlayedPercent { get; set; } = 90;
 
-    /// <summary>Comma-separated Jellyfin user names that get the matinee. Empty means everyone.</summary>
-    public string strAllowedUserNames { get; set; } = string.Empty;
+    /// <summary>
+    /// Jellyfin user IDs (32 hex digits, no dashes) that get a serial chapter. Opt-in: a user who is not listed still gets the
+    /// refreshment, Coming Soon and pre-roll slots, but no serial, and their bookmark never moves. Filled in from the plugin page.
+    /// </summary>
+    public List<string> lstSerialUserIds { get; set; } = new();
+
+    /// <summary>
+    /// Optional. User name that inherits the old shared (v0.1 to v0.2) bookmark the first time per-user bookmarks are created.
+    /// If blank, the user who last played a chapter, or the only user on the server, is used.
+    /// </summary>
+    public string strLegacyOwnerUserName { get; set; } = string.Empty;
 }

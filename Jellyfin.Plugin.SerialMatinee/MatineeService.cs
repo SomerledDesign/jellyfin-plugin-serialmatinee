@@ -18,7 +18,10 @@ using Microsoft.Extensions.Logging;
 
 namespace Jellyfin.Plugin.SerialMatinee;
 
-/// <summary>Owns the serial list, the on-disk cursor, the matinee program and the "chapter actually played" listener.</summary>
+/// <summary>
+/// Owns the serial list, the per-user on-disk bookmarks, the matinee program and the "chapter actually played" listener.
+/// Each opted-in user has their own bookmark; everybody else only gets the non-serial slots.
+/// </summary>
 public sealed class MatineeService : IHostedService
 {
     private static readonly HashSet<string> _hsVideoExtensions = new(StringComparer.OrdinalIgnoreCase)
@@ -31,33 +34,43 @@ public sealed class MatineeService : IHostedService
     private readonly ILibraryManager _libraryManager;
     private readonly ISessionManager _sessionManager;
     private readonly IProviderManager _providerManager;
+    private readonly IUserManager _userManager;
     private readonly IFileSystem _fileSystem;
     private readonly ILogger<MatineeService> _logger;
     private readonly object _objLock = new();
     private readonly Random _rng = new();
     private List<SerialInfo> _lstSerials = new();
-    private MatineeState _state = new();
+    private UserStore _store = new();
     private bool _bScanned;
 
-    public MatineeService(ILibraryManager libraryManager, ISessionManager sessionManager, IProviderManager providerManager, IFileSystem fileSystem, ILogger<MatineeService> logger)
+    public MatineeService(ILibraryManager libraryManager, ISessionManager sessionManager, IProviderManager providerManager, IUserManager userManager, IFileSystem fileSystem, ILogger<MatineeService> logger)
     {
         _libraryManager = libraryManager;
         _sessionManager = sessionManager;
         _providerManager = providerManager;
+        _userManager = userManager;
         _fileSystem = fileSystem;
         _logger = logger;
     }
 
     private static PluginConfiguration Config => Plugin.Instance?.Configuration ?? new PluginConfiguration();
 
-    private static string StatePath
+    private static string ConfigDir
     {
         get
         {
             string? strDir = Path.GetDirectoryName(Plugin.Instance?.ConfigurationFilePath ?? string.Empty);
-            return Path.Combine(string.IsNullOrEmpty(strDir) ? "." : strDir, "SerialMatinee.state.json");
+            return string.IsNullOrEmpty(strDir) ? "." : strDir;
         }
     }
+
+    /// <summary>The 0.1.x shared bookmark. Read once for migration; never modified or deleted by this version.</summary>
+    private static string LegacyStatePath => Path.Combine(ConfigDir, "SerialMatinee.state.json");
+
+    /// <summary>The per-user bookmarks.</summary>
+    private static string StatePath => Path.Combine(ConfigDir, "SerialMatinee.users.json");
+
+    private static string KeyOf(Guid guidUser) => guidUser.ToString("N");
 
     public Task StartAsync(CancellationToken cancellationToken)
     {
@@ -87,6 +100,143 @@ public sealed class MatineeService : IHostedService
     {
         _sessionManager.PlaybackStopped -= OnPlaybackStopped;
         return Task.CompletedTask;
+    }
+
+    // ---------- users ----------
+
+    /// <summary>Users who opted in to serials (by ID, as stored on the plugin page).</summary>
+    private static HashSet<Guid> EnabledUserIds()
+    {
+        var hsIds = new HashSet<Guid>();
+        foreach (string strId in Config.lstSerialUserIds ?? new List<string>())
+        {
+            if (Guid.TryParse(strId, out Guid guidId) && guidId != Guid.Empty)
+            {
+                hsIds.Add(guidId);
+            }
+        }
+
+        return hsIds;
+    }
+
+    private string NameOfUser(Guid guidUser)
+    {
+        try
+        {
+            return _userManager.GetUserById(guidUser)?.Username ?? "(unknown user)";
+        }
+        catch
+        {
+            return "(unknown user)";
+        }
+    }
+
+    /// <summary>Gets the user's bookmark, creating one at the start of the serial order if the user has none yet.</summary>
+    private MatineeState StateFor(Guid guidUser)
+    {
+        string strKey = KeyOf(guidUser);
+        if (!_store.dicUsers.TryGetValue(strKey, out var st))
+        {
+            st = new MatineeState();
+            _store.dicUsers[strKey] = st;
+            if (_lstSerials.Count > 0)
+            {
+                MoveToNextSerialLocked(st, -1);
+            }
+
+            _logger.LogInformation("SerialMatinee: new bookmark for user {User} ({Id}); starts at {Serial} / {Chapter}", NameOfUser(guidUser), strKey, st.strNextSerial ?? "(none yet)", st.strNextChapter ?? "(none yet)");
+            SaveStateLocked();
+        }
+
+        return st;
+    }
+
+    // ---------- migration of the shared 0.1.x bookmark ----------
+
+    /// <summary>
+    /// The first time per-user bookmarks exist, the old shared bookmark becomes one user's bookmark (that user keeps their place)
+    /// and that user is switched on for serials. Everyone else starts unticked and at the beginning when they are ticked.
+    /// </summary>
+    private void MigrateLegacyLocked()
+    {
+        if (_store.bMigrationDone)
+        {
+            return;
+        }
+
+        if (!File.Exists(LegacyStatePath))
+        {
+            _store.bMigrationDone = true;
+            SaveStateLocked();
+            return;
+        }
+
+        MatineeState? legacy;
+        try
+        {
+            legacy = JsonSerializer.Deserialize<MatineeState>(File.ReadAllText(LegacyStatePath));
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "SerialMatinee: could not read the old shared bookmark {Path}; will retry on the next scan", LegacyStatePath);
+            return;
+        }
+
+        if (legacy is null)
+        {
+            _store.bMigrationDone = true;
+            SaveStateLocked();
+            return;
+        }
+
+        User? owner = FindLegacyOwner(legacy);
+        if (owner is null)
+        {
+            _logger.LogWarning("SerialMatinee: found the old shared bookmark ({Serial} / {Chapter}) but cannot tell whose it is. Set 'legacy owner user name' in the plugin configuration; will retry on the next scan", legacy.strNextSerial ?? "(none)", legacy.strNextChapter ?? "(none)");
+            return;
+        }
+
+        var st = new MatineeState
+        {
+            strNextSerial = legacy.strNextSerial,
+            strNextChapter = legacy.strNextChapter,
+            lstFinishedSerials = new List<string>(legacy.lstFinishedSerials),
+            strLastPlayedUtc = legacy.strLastPlayedUtc,
+            strLastPlayedBy = legacy.strLastPlayedBy,
+            lstHistory = new List<HistoryEntry>(legacy.lstHistory)
+        };
+        _store.dicUsers[KeyOf(owner.Id)] = st;
+        _store.bMigrationDone = true;
+        _store.strMigratedLegacyTo = KeyOf(owner.Id);
+
+        var cfg = Config;
+        cfg.lstSerialUserIds ??= new List<string>();
+        if (!EnabledUserIds().Contains(owner.Id))
+        {
+            cfg.lstSerialUserIds.Add(KeyOf(owner.Id));
+            Plugin.Instance?.SaveConfiguration();
+        }
+
+        SaveStateLocked();
+        _logger.LogInformation("SerialMatinee: migrated the shared bookmark to user {User} ({Id}): {Serial} / {Chapter}. The old file {Path} is left untouched", owner.Username, KeyOf(owner.Id), st.strNextSerial ?? "(none)", st.strNextChapter ?? "(none)", LegacyStatePath);
+    }
+
+    private User? FindLegacyOwner(MatineeState legacy)
+    {
+        foreach (string? strName in new[] { Config.strLegacyOwnerUserName, legacy.strLastPlayedBy })
+        {
+            if (!string.IsNullOrWhiteSpace(strName))
+            {
+                var user = _userManager.GetUserByName(strName);
+                if (user is not null)
+                {
+                    return user;
+                }
+            }
+        }
+
+        var lstUsers = _userManager.GetUsers().ToList();
+        return lstUsers.Count == 1 ? lstUsers[0] : null;
     }
 
     // ---------- scanning ----------
@@ -144,30 +294,39 @@ public sealed class MatineeService : IHostedService
             catch (UnauthorizedAccessException ex)
             {
                 _bScanned = true;
-                _logger.LogError(ex, "SerialMatinee: permission denied reading serials folder {Path}; keeping the previously saved place", strRoot);
+                _logger.LogError(ex, "SerialMatinee: permission denied reading serials folder {Path}; keeping the previously saved places", strRoot);
                 return;
             }
         }
 
         _lstSerials = lstSerials;
         _bScanned = true;
-        _state.lstSkippedOnLastScan = lstSkipped;
-        _state.strLastScanUtc = DateTime.UtcNow.ToString("o");
+        _store.lstSkippedOnLastScan = lstSkipped;
+        _store.strLastScanUtc = DateTime.UtcNow.ToString("o");
 
         for (int i32Index = 0; i32Index < lstSerials.Count; i32Index++)
         {
             _logger.LogInformation("SerialMatinee: serial {Index}: {Name} ({Count} chapters)", i32Index + 1, lstSerials[i32Index].strName, lstSerials[i32Index].lstChapters.Count);
         }
 
-        ValidateCursorLocked();
-        SaveStateLocked();
+        MigrateLegacyLocked();
 
-        // Pre-register the next chapter and the slot files so the first showing is ready (and runtimes get probed).
-        string? strNextPath = CurrentChapterPathLocked();
-        if (strNextPath is not null)
+        var lstNext = new List<string>();
+        foreach (Guid guidUser in EnabledUserIds())
         {
-            EnsureItem(strNextPath);
+            var st = StateFor(guidUser);
+            ValidateCursorLocked(st);
+            lstNext.Add(NameOfUser(guidUser) + "=" + (st.strNextSerial ?? "(none)") + " / " + (st.strNextChapter ?? "(none)"));
+
+            // Pre-register the next chapter so the first showing is ready (and its runtime gets probed).
+            string? strNextPath = CurrentChapterPathLocked(st);
+            if (strNextPath is not null)
+            {
+                EnsureItem(strNextPath);
+            }
         }
+
+        SaveStateLocked();
 
         foreach (string strSlotFile in AllSlotFiles())
         {
@@ -175,18 +334,17 @@ public sealed class MatineeService : IHostedService
         }
 
         _logger.LogInformation(
-            "SerialMatinee: scan ({Reason}) found {Serials} serial(s), skipped {Skipped} item(s). Next up: {Serial} / {Chapter}",
+            "SerialMatinee: scan ({Reason}) found {Serials} serial(s), skipped {Skipped} item(s). Next up: {Next}",
             strReason,
             lstSerials.Count,
             lstSkipped.Count,
-            _state.strNextSerial ?? "(none)",
-            _state.strNextChapter ?? "(none)");
+            lstNext.Count == 0 ? "(no users have serials switched on)" : string.Join("; ", lstNext));
     }
 
     /// <summary>
-    /// v0.1.1: a chapter is a video file directly in the serial folder, or a subfolder ("Chapter 1") holding a video.
+    /// A chapter is a video file directly in the serial folder, or a subfolder ("Chapter 1") holding a video.
     /// Returns chapter ids relative to the serial folder (e.g. "Chapter 2 - B.mkv" or "Chapter 1/Captain America_ 1944 Serial - #1.mp4"),
-    /// ordered naturally by the chapter file or folder name. v0.1 ids (plain file names) are therefore unchanged.
+    /// ordered naturally by the chapter file or folder name.
     /// </summary>
     private List<string> FindChapters(string strDir, string strSerialName)
     {
@@ -228,54 +386,50 @@ public sealed class MatineeService : IHostedService
         return !strName.StartsWith('.') && _hsVideoExtensions.Contains(Path.GetExtension(strPath));
     }
 
-    // ---------- cursor ----------
+    // ---------- cursor (one per user) ----------
 
-    private void ValidateCursorLocked()
+    private void ValidateCursorLocked(MatineeState st)
     {
         if (_lstSerials.Count == 0)
         {
             return; // keep whatever was saved; nothing to play right now
         }
 
-        int i32Serial = IndexOfSerial(_state.strNextSerial);
+        int i32Serial = IndexOfSerial(st.strNextSerial);
         if (i32Serial < 0)
         {
             // Unknown or removed serial: go to the first unfinished serial that sorts after it.
             int i32After = -1;
-            if (_state.strNextSerial is not null)
+            if (st.strNextSerial is not null)
             {
-                i32After = _lstSerials.FindLastIndex(s => NaturalComparer.Instance.Compare(s.strName, _state.strNextSerial) < 0);
+                i32After = _lstSerials.FindLastIndex(s => NaturalComparer.Instance.Compare(s.strName, st.strNextSerial) < 0);
+                _logger.LogWarning("SerialMatinee: saved serial {Serial} is gone; moving on", st.strNextSerial);
             }
 
-            if (_state.strNextSerial is not null)
-            {
-                _logger.LogWarning("SerialMatinee: saved serial {Serial} is gone; moving on", _state.strNextSerial);
-            }
-
-            MoveToNextSerialLocked(i32After);
+            MoveToNextSerialLocked(st, i32After);
             return;
         }
 
         var serial = _lstSerials[i32Serial];
-        if (_state.strNextChapter is null || !serial.lstChapters.Contains(_state.strNextChapter))
+        if (st.strNextChapter is null || !serial.lstChapters.Contains(st.strNextChapter))
         {
-            string? strFallback = _state.strNextChapter is null
+            string? strFallback = st.strNextChapter is null
                 ? serial.lstChapters[0]
-                : serial.lstChapters.FirstOrDefault(c => NaturalComparer.Instance.Compare(c, _state.strNextChapter) > 0);
+                : serial.lstChapters.FirstOrDefault(c => NaturalComparer.Instance.Compare(c, st.strNextChapter) > 0);
             if (strFallback is null)
             {
-                _logger.LogWarning("SerialMatinee: saved chapter {Chapter} is gone and nothing follows it; serial {Serial} treated as finished", _state.strNextChapter, serial.strName);
-                MarkFinishedLocked(serial.strName);
-                MoveToNextSerialLocked(i32Serial);
+                _logger.LogWarning("SerialMatinee: saved chapter {Chapter} is gone and nothing follows it; serial {Serial} treated as finished", st.strNextChapter, serial.strName);
+                MarkFinishedLocked(st, serial.strName);
+                MoveToNextSerialLocked(st, i32Serial);
             }
             else
             {
-                if (_state.strNextChapter is not null)
+                if (st.strNextChapter is not null)
                 {
-                    _logger.LogWarning("SerialMatinee: saved chapter {Chapter} is gone; using {Fallback}", _state.strNextChapter, strFallback);
+                    _logger.LogWarning("SerialMatinee: saved chapter {Chapter} is gone; using {Fallback}", st.strNextChapter, strFallback);
                 }
 
-                _state.strNextChapter = strFallback;
+                st.strNextChapter = strFallback;
             }
         }
     }
@@ -283,22 +437,22 @@ public sealed class MatineeService : IHostedService
     private int IndexOfSerial(string? strName) =>
         strName is null ? -1 : _lstSerials.FindIndex(s => string.Equals(s.strName, strName, StringComparison.Ordinal));
 
-    private void MarkFinishedLocked(string strName)
+    private static void MarkFinishedLocked(MatineeState st, string strName)
     {
-        if (!_state.lstFinishedSerials.Contains(strName))
+        if (!st.lstFinishedSerials.Contains(strName))
         {
-            _state.lstFinishedSerials.Add(strName);
+            st.lstFinishedSerials.Add(strName);
         }
     }
 
     /// <summary>Moves to the next serial after index i32From that is not finished, wrapping around. If every serial is finished, starts a fresh round.</summary>
-    private void MoveToNextSerialLocked(int i32From)
+    private void MoveToNextSerialLocked(MatineeState st, int i32From)
     {
         int u32Count = _lstSerials.Count;
         if (u32Count == 0)
         {
-            _state.strNextSerial = null;
-            _state.strNextChapter = null;
+            st.strNextSerial = null;
+            st.strNextChapter = null;
             return;
         }
 
@@ -306,67 +460,67 @@ public sealed class MatineeService : IHostedService
         {
             int i32Index = (((i32From + i32Step) % u32Count) + u32Count) % u32Count;
             var serial = _lstSerials[i32Index];
-            if (!_state.lstFinishedSerials.Contains(serial.strName))
+            if (!st.lstFinishedSerials.Contains(serial.strName))
             {
-                _state.strNextSerial = serial.strName;
-                _state.strNextChapter = serial.lstChapters[0];
+                st.strNextSerial = serial.strName;
+                st.strNextChapter = serial.lstChapters[0];
                 return;
             }
         }
 
         _logger.LogInformation("SerialMatinee: every serial has been finished; starting a new round");
-        _state.lstFinishedSerials.Clear();
+        st.lstFinishedSerials.Clear();
         int i32Wrap = (((i32From + 1) % u32Count) + u32Count) % u32Count;
-        _state.strNextSerial = _lstSerials[i32Wrap].strName;
-        _state.strNextChapter = _lstSerials[i32Wrap].lstChapters[0];
+        st.strNextSerial = _lstSerials[i32Wrap].strName;
+        st.strNextChapter = _lstSerials[i32Wrap].lstChapters[0];
     }
 
-    private string? CurrentChapterPathLocked()
+    private string? CurrentChapterPathLocked(MatineeState st)
     {
-        int i32Serial = IndexOfSerial(_state.strNextSerial);
-        if (i32Serial < 0 || _state.strNextChapter is null)
+        int i32Serial = IndexOfSerial(st.strNextSerial);
+        if (i32Serial < 0 || st.strNextChapter is null)
         {
             return null;
         }
 
-        return Path.Combine(_lstSerials[i32Serial].strFolderPath, _state.strNextChapter.Replace('/', Path.DirectorySeparatorChar));
+        return Path.Combine(_lstSerials[i32Serial].strFolderPath, st.strNextChapter.Replace('/', Path.DirectorySeparatorChar));
     }
 
-    private void AdvanceLocked(string strBy, string strHow)
+    private void AdvanceLocked(MatineeState st, string strBy, string strHow)
     {
-        int i32Serial = IndexOfSerial(_state.strNextSerial);
+        int i32Serial = IndexOfSerial(st.strNextSerial);
         if (i32Serial < 0)
         {
-            MoveToNextSerialLocked(-1);
+            MoveToNextSerialLocked(st, -1);
             SaveStateLocked();
             return;
         }
 
         var serial = _lstSerials[i32Serial];
-        _state.lstHistory.Insert(0, new HistoryEntry { strSerial = serial.strName, strChapter = _state.strNextChapter ?? string.Empty, strUtc = DateTime.UtcNow.ToString("o"), strBy = strBy, strHow = strHow });
-        if (_state.lstHistory.Count > 50)
+        st.lstHistory.Insert(0, new HistoryEntry { strSerial = serial.strName, strChapter = st.strNextChapter ?? string.Empty, strUtc = DateTime.UtcNow.ToString("o"), strBy = strBy, strHow = strHow });
+        if (st.lstHistory.Count > 50)
         {
-            _state.lstHistory.RemoveRange(50, _state.lstHistory.Count - 50);
+            st.lstHistory.RemoveRange(50, st.lstHistory.Count - 50);
         }
 
-        _state.strLastPlayedUtc = DateTime.UtcNow.ToString("o");
-        _state.strLastPlayedBy = strBy;
+        st.strLastPlayedUtc = DateTime.UtcNow.ToString("o");
+        st.strLastPlayedBy = strBy;
 
-        int i32Chapter = _state.strNextChapter is null ? -1 : serial.lstChapters.IndexOf(_state.strNextChapter);
+        int i32Chapter = st.strNextChapter is null ? -1 : serial.lstChapters.IndexOf(st.strNextChapter);
         if (i32Chapter >= 0 && i32Chapter + 1 < serial.lstChapters.Count)
         {
-            _state.strNextChapter = serial.lstChapters[i32Chapter + 1];
+            st.strNextChapter = serial.lstChapters[i32Chapter + 1];
         }
         else
         {
-            _logger.LogInformation("SerialMatinee: finished serial {Serial}", serial.strName);
-            MarkFinishedLocked(serial.strName);
-            MoveToNextSerialLocked(i32Serial);
+            _logger.LogInformation("SerialMatinee: {By} finished serial {Serial}", strBy, serial.strName);
+            MarkFinishedLocked(st, serial.strName);
+            MoveToNextSerialLocked(st, i32Serial);
         }
 
         SaveStateLocked();
-        _logger.LogInformation("SerialMatinee: advanced ({How} by {By}). Next up: {Serial} / {Chapter}", strHow, strBy, _state.strNextSerial, _state.strNextChapter);
-        string? strNext = CurrentChapterPathLocked();
+        _logger.LogInformation("SerialMatinee: advanced {By}'s bookmark ({How}). Next up: {Serial} / {Chapter}", strBy, strHow, st.strNextSerial, st.strNextChapter);
+        string? strNext = CurrentChapterPathLocked(st);
         if (strNext is not null)
         {
             EnsureItem(strNext);
@@ -379,40 +533,49 @@ public sealed class MatineeService : IHostedService
     {
         try
         {
-            if (e.Item is null)
+            if (e.Item is null || e.Users is null)
             {
                 return;
             }
 
             lock (_objLock)
             {
-                string? strPath = CurrentChapterPathLocked();
-                if (strPath is null || e.Item.Id != ItemIdFor(strPath))
+                var hsEnabled = EnabledUserIds();
+                foreach (User user in e.Users)
                 {
-                    return;
-                }
+                    // A user who is switched off never moves; a user with no bookmark yet has nothing to move.
+                    if (!hsEnabled.Contains(user.Id) || !_store.dicUsers.TryGetValue(KeyOf(user.Id), out var st))
+                    {
+                        continue;
+                    }
 
-                long? i64Runtime = _libraryManager.GetItemById(e.Item.Id)?.RunTimeTicks ?? e.Item.RunTimeTicks ?? e.MediaInfo?.RunTimeTicks;
-                long i64Position = e.PlaybackPositionTicks ?? 0;
-                bool bPlayed = e.PlayedToCompletion;
-                if (!bPlayed && i64Runtime.HasValue && i64Runtime.Value > 0 && i64Position > 0)
-                {
-                    int i32Pct = Math.Clamp(Config.i32PlayedPercent, 1, 100);
-                    bPlayed = (i64Position * 100) >= (i64Runtime.Value * i32Pct) || i64Position >= i64Runtime.Value - TimeSpan.TicksPerSecond * 5;
-                }
+                    string? strPath = CurrentChapterPathLocked(st);
+                    if (strPath is null || e.Item.Id != ItemIdFor(strPath))
+                    {
+                        continue;
+                    }
 
-                string strBy = e.Users?.FirstOrDefault()?.Username ?? e.DeviceName ?? "unknown";
-                _logger.LogInformation(
-                    "SerialMatinee: chapter {Chapter} stopped at {Pos} of {Runtime} ticks (played-to-completion={Ptc}) by {By}; counts as played: {Played}",
-                    _state.strNextChapter,
-                    i64Position,
-                    i64Runtime?.ToString() ?? "unknown",
-                    e.PlayedToCompletion,
-                    strBy,
-                    bPlayed);
-                if (bPlayed)
-                {
-                    AdvanceLocked(strBy, "played");
+                    long? i64Runtime = _libraryManager.GetItemById(e.Item.Id)?.RunTimeTicks ?? e.Item.RunTimeTicks ?? e.MediaInfo?.RunTimeTicks;
+                    long i64Position = e.PlaybackPositionTicks ?? 0;
+                    bool bPlayed = e.PlayedToCompletion;
+                    if (!bPlayed && i64Runtime.HasValue && i64Runtime.Value > 0 && i64Position > 0)
+                    {
+                        int i32Pct = Math.Clamp(Config.i32PlayedPercent, 1, 100);
+                        bPlayed = (i64Position * 100) >= (i64Runtime.Value * i32Pct) || i64Position >= i64Runtime.Value - (TimeSpan.TicksPerSecond * 5);
+                    }
+
+                    _logger.LogInformation(
+                        "SerialMatinee: {User} stopped chapter {Chapter} at {Pos} of {Runtime} ticks (played-to-completion={Ptc}); counts as played: {Played}",
+                        user.Username,
+                        st.strNextChapter,
+                        i64Position,
+                        i64Runtime?.ToString() ?? "unknown",
+                        e.PlayedToCompletion,
+                        bPlayed);
+                    if (bPlayed)
+                    {
+                        AdvanceLocked(st, user.Username, "played");
+                    }
                 }
             }
         }
@@ -432,15 +595,7 @@ public sealed class MatineeService : IHostedService
             return Enumerable.Empty<IntroInfo>();
         }
 
-        if (!string.IsNullOrWhiteSpace(cfg.strAllowedUserNames))
-        {
-            var hsUsers = cfg.strAllowedUserNames.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).ToHashSet(StringComparer.OrdinalIgnoreCase);
-            if (!hsUsers.Contains(user.Username))
-            {
-                return Enumerable.Empty<IntroInfo>();
-            }
-        }
-
+        bool bSerials = EnabledUserIds().Contains(user.Id);
         var lstProgram = new List<IntroInfo>();
         var lstNames = new List<string>();
         lock (_objLock)
@@ -455,7 +610,7 @@ public sealed class MatineeService : IHostedService
             {
                 string? strPath = strSlot.ToLowerInvariant() switch
                 {
-                    "serial" => CurrentChapterPathLocked(),
+                    "serial" => bSerials ? CurrentChapterPathLocked(StateFor(user.Id)) : null,
                     "refreshment" => PickFrom(cfg.strRefreshmentPath, hsUsed),
                     "comingsoon" => PickFrom(cfg.strComingSoonPath, hsUsed),
                     "preroll" => PickFrom(cfg.strPreRollPath, hsUsed),
@@ -473,7 +628,7 @@ public sealed class MatineeService : IHostedService
             }
         }
 
-        _logger.LogInformation("SerialMatinee: program for {Movie} ({User}): {Program}", item.Name, user.Username, lstNames.Count == 0 ? "(empty)" : string.Join(" | ", lstNames));
+        _logger.LogInformation("SerialMatinee: program for {Movie} ({User}, serials {Serials}): {Program}", item.Name, user.Username, bSerials ? "on" : "off", lstNames.Count == 0 ? "(empty)" : string.Join(" | ", lstNames));
         return lstProgram;
     }
 
@@ -565,14 +720,14 @@ public sealed class MatineeService : IHostedService
         {
             if (File.Exists(StatePath))
             {
-                _state = JsonSerializer.Deserialize<MatineeState>(File.ReadAllText(StatePath)) ?? new MatineeState();
-                _logger.LogInformation("SerialMatinee: loaded state. Next up: {Serial} / {Chapter}", _state.strNextSerial ?? "(none)", _state.strNextChapter ?? "(none)");
+                _store = JsonSerializer.Deserialize<UserStore>(File.ReadAllText(StatePath)) ?? new UserStore();
+                _logger.LogInformation("SerialMatinee: loaded {Count} per-user bookmark(s)", _store.dicUsers.Count);
             }
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "SerialMatinee: could not read {Path}; starting fresh", StatePath);
-            _state = new MatineeState();
+            _logger.LogError(ex, "SerialMatinee: could not read {Path}; keeping it untouched and starting with no bookmarks in memory", StatePath);
+            _store = new UserStore { bMigrationDone = true };
         }
     }
 
@@ -581,7 +736,7 @@ public sealed class MatineeService : IHostedService
         try
         {
             string strTemp = StatePath + ".tmp";
-            File.WriteAllText(strTemp, JsonSerializer.Serialize(_state, _jsonOptions));
+            File.WriteAllText(strTemp, JsonSerializer.Serialize(_store, _jsonOptions));
             File.Move(strTemp, StatePath, true);
         }
         catch (Exception ex)
@@ -592,92 +747,140 @@ public sealed class MatineeService : IHostedService
 
     // ---------- admin ----------
 
-    public object GetStatus()
+    /// <summary>Status for the plugin page. The bookmark shown is for strUserId (a ticked user), or the first ticked user.</summary>
+    public object GetStatus(Guid? guidUser = null)
     {
         lock (_objLock)
         {
+            var hsEnabled = EnabledUserIds();
+            var lstUsers = hsEnabled
+                .Select(g => new { guid = g, st = _store.dicUsers.TryGetValue(KeyOf(g), out var s) ? s : null })
+                .Select(x => new
+                {
+                    strUserId = KeyOf(x.guid),
+                    strUserName = NameOfUser(x.guid),
+                    strNextSerial = x.st?.strNextSerial,
+                    strNextChapter = x.st?.strNextChapter
+                })
+                .OrderBy(u => u.strUserName, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+            string? strSelected = guidUser.HasValue && hsEnabled.Contains(guidUser.Value) ? KeyOf(guidUser.Value) : lstUsers.FirstOrDefault()?.strUserId;
+            MatineeState? st2 = strSelected is not null && _store.dicUsers.TryGetValue(strSelected, out var s2) ? s2 : null;
             return new
             {
-                strNextSerial = _state.strNextSerial,
-                strNextChapter = _state.strNextChapter,
                 strStatePath = StatePath,
-                strLastScanUtc = _state.strLastScanUtc,
-                lstSerials = _lstSerials.Select(s => new { s.strName, u32Chapters = s.lstChapters.Count, bFinished = _state.lstFinishedSerials.Contains(s.strName), lstChapters = s.lstChapters }).ToList(),
-                lstSkipped = _state.lstSkippedOnLastScan,
-                lstHistory = _state.lstHistory.Take(10).ToList()
+                strLastScanUtc = _store.strLastScanUtc,
+                lstUsers,
+                strSelectedUserId = strSelected,
+                strNextSerial = st2?.strNextSerial,
+                strNextChapter = st2?.strNextChapter,
+                lstSerials = _lstSerials.Select(s => new
+                {
+                    s.strName,
+                    u32Chapters = s.lstChapters.Count,
+                    bFinished = st2 is not null && st2.lstFinishedSerials.Contains(s.strName),
+                    lstChapters = s.lstChapters
+                }).ToList(),
+                lstSkipped = _store.lstSkippedOnLastScan,
+                lstHistory = st2?.lstHistory.Take(10).ToList() ?? new List<HistoryEntry>()
             };
         }
     }
 
-    public void Skip(string strBy)
+    private MatineeState? AdminStateLocked(Guid guidUser) =>
+        EnabledUserIds().Contains(guidUser) ? StateFor(guidUser) : null;
+
+    public bool Skip(Guid guidUser, string strBy)
     {
         lock (_objLock)
         {
-            AdvanceLocked(strBy, "admin skip");
+            var st = AdminStateLocked(guidUser);
+            if (st is null)
+            {
+                return false;
+            }
+
+            AdvanceLocked(st, strBy, "admin skip");
+            return true;
         }
     }
 
-    public void Previous()
+    public bool Previous(Guid guidUser)
     {
         lock (_objLock)
         {
-            int i32Serial = IndexOfSerial(_state.strNextSerial);
+            var st = AdminStateLocked(guidUser);
+            if (st is null)
+            {
+                return false;
+            }
+
+            int i32Serial = IndexOfSerial(st.strNextSerial);
             if (i32Serial < 0)
             {
-                return;
+                return true;
             }
 
             var serial = _lstSerials[i32Serial];
-            int i32Chapter = _state.strNextChapter is null ? 0 : serial.lstChapters.IndexOf(_state.strNextChapter);
+            int i32Chapter = st.strNextChapter is null ? 0 : serial.lstChapters.IndexOf(st.strNextChapter);
             if (i32Chapter > 0)
             {
-                _state.strNextChapter = serial.lstChapters[i32Chapter - 1];
+                st.strNextChapter = serial.lstChapters[i32Chapter - 1];
             }
             else
             {
                 int i32Prev = (i32Serial - 1 + _lstSerials.Count) % _lstSerials.Count;
                 var prev = _lstSerials[i32Prev];
-                _state.lstFinishedSerials.Remove(prev.strName);
-                _state.strNextSerial = prev.strName;
-                _state.strNextChapter = prev.lstChapters[^1];
+                st.lstFinishedSerials.Remove(prev.strName);
+                st.strNextSerial = prev.strName;
+                st.strNextChapter = prev.lstChapters[^1];
             }
 
             SaveStateLocked();
-            _logger.LogInformation("SerialMatinee: admin stepped back. Next up: {Serial} / {Chapter}", _state.strNextSerial, _state.strNextChapter);
+            _logger.LogInformation("SerialMatinee: admin stepped {User} back. Next up: {Serial} / {Chapter}", NameOfUser(guidUser), st.strNextSerial, st.strNextChapter);
+            return true;
         }
     }
 
-    public bool Jump(string strSerial, string? strChapter)
+    public bool Jump(Guid guidUser, string strSerial, string? strChapter)
     {
         lock (_objLock)
         {
+            var st = AdminStateLocked(guidUser);
             int i32Serial = IndexOfSerial(strSerial);
-            if (i32Serial < 0)
+            if (st is null || i32Serial < 0)
             {
                 return false;
             }
 
             var serial = _lstSerials[i32Serial];
             string strTarget = strChapter is not null && serial.lstChapters.Contains(strChapter) ? strChapter : serial.lstChapters[0];
-            _state.lstFinishedSerials.Remove(serial.strName);
-            _state.strNextSerial = serial.strName;
-            _state.strNextChapter = strTarget;
+            st.lstFinishedSerials.Remove(serial.strName);
+            st.strNextSerial = serial.strName;
+            st.strNextChapter = strTarget;
             SaveStateLocked();
-            _logger.LogInformation("SerialMatinee: admin jump. Next up: {Serial} / {Chapter}", _state.strNextSerial, _state.strNextChapter);
+            _logger.LogInformation("SerialMatinee: admin jumped {User}. Next up: {Serial} / {Chapter}", NameOfUser(guidUser), st.strNextSerial, st.strNextChapter);
             return true;
         }
     }
 
-    public void Reset()
+    public bool Reset(Guid guidUser)
     {
         lock (_objLock)
         {
-            _state.lstFinishedSerials.Clear();
-            _state.strNextSerial = null;
-            _state.strNextChapter = null;
-            MoveToNextSerialLocked(-1);
+            var st = AdminStateLocked(guidUser);
+            if (st is null)
+            {
+                return false;
+            }
+
+            st.lstFinishedSerials.Clear();
+            st.strNextSerial = null;
+            st.strNextChapter = null;
+            MoveToNextSerialLocked(st, -1);
             SaveStateLocked();
-            _logger.LogInformation("SerialMatinee: admin reset. Next up: {Serial} / {Chapter}", _state.strNextSerial ?? "(none)", _state.strNextChapter ?? "(none)");
+            _logger.LogInformation("SerialMatinee: admin reset {User}. Next up: {Serial} / {Chapter}", NameOfUser(guidUser), st.strNextSerial ?? "(none)", st.strNextChapter ?? "(none)");
+            return true;
         }
     }
 }

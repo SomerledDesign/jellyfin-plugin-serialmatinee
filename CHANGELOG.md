@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.3.0
+
+- Per-user bookmarks. Each user has their own place in the serials, and only that user's own playback (to the played-at percentage) moves it.
+- Serials are now opt-in per user. The plugin page lists every Jellyfin user as a checkbox list (new users appear automatically). Unticked users still get the refreshment bumper, Coming Soon and the pre-roll, just no serial chapter, and their bookmark never moves.
+- The old "Only these users" text box is gone. Selection is stored by user ID.
+- Upgrading from 0.1.x: the old shared bookmark moves to one user once (the name in "Inherit the old shared bookmark", else the last user who played a chapter, else the only user), who is ticked automatically. The old SerialMatinee.state.json is left untouched so a rollback keeps it. New state is in SerialMatinee.users.json.
+- The plugin page can manage the bookmark of any ticked user.
+
 ## 0.1.2.0
 
 - First public release, built for Jellyfin 12.4 (`targetAbi` 12.4.0.0).

@@ -23,10 +23,17 @@
                 <div class="inputContainer"><label class="inputLabel" for="strPreRollPath">Pre-roll (folder or file)</label><input id="strPreRollPath" type="text" is="emby-input" /></div>
                 <div class="inputContainer"><label class="inputLabel" for="strSlotOrder">Slot order</label><input id="strSlotOrder" type="text" is="emby-input" /><div class="fieldDescription">Comma list of: refreshment, comingsoon, serial, preroll</div></div>
                 <div class="inputContainer"><label class="inputLabel" for="i32PlayedPercent">Chapter counts as played at (%)</label><input id="i32PlayedPercent" type="number" min="1" max="100" is="emby-input" /></div>
-                <div class="inputContainer"><label class="inputLabel" for="strAllowedUserNames">Only these users (comma list, blank = everyone)</label><input id="strAllowedUserNames" type="text" is="emby-input" /></div>
+                <div class="inputContainer"><label class="inputLabel" for="strLegacyOwnerUserName">Inherit the old shared bookmark (user name, only used once)</label><input id="strLegacyOwnerUserName" type="text" is="emby-input" /><div class="fieldDescription">Upgrading from 0.1.x: this user keeps the old shared place. Leave blank to use whoever last played a chapter.</div></div>
+                <h3>Who gets a serial chapter</h3>
+                <p class="fieldDescription">Every Jellyfin user is listed here, including ones added later. Tick a user to give them a serial and their own bookmark. Users left unticked still get the other slots (bumper, Coming Soon, pre-roll) but no serial chapter, and their bookmark never moves. A new user starts at the beginning of the serial order when you first tick them.</p>
+                <div id="smUserList">Loading users...</div>
                 <button is="emby-button" type="submit" class="raised button-submit block emby-button"><span>Save</span></button>
             </form>
             <h3>Now up next</h3>
+            <div class="inputContainer">
+                <label class="inputLabel" for="smUserSelect">Bookmark for</label>
+                <select id="smUserSelect" is="emby-select"></select>
+            </div>
             <div id="smStatus">Loading...</div>
             <div style="margin-top:1em">
                 <button is="emby-button" type="button" class="raised emby-button" id="smRescan">Rescan folder</button>
@@ -41,19 +48,25 @@
                 <select id="smJumpChapter" is="emby-select"></select>
                 <button is="emby-button" type="button" class="raised emby-button" id="smJump">Jump</button>
             </div>
+            <h3>All ticked users</h3>
+            <div id="smAllUsers"></div>
             <h3>Skipped on last scan</h3>
             <div id="smSkipped"></div>
-            <h3>Recent chapters</h3>
+            <h3>Recent chapters (selected user)</h3>
             <div id="smHistory"></div>
         </div>
     </div>
     <script type="text/javascript">
         (function () {
             var pluginId = '5e7a1d2c-9b4f-4c3e-8a61-0d2f6b9c7e15';
-            var fields = ['strSerialsPath', 'strRefreshmentPath', 'strComingSoonPath', 'strPreRollPath', 'strSlotOrder', 'i32PlayedPercent', 'strAllowedUserNames'];
+            var fields = ['strSerialsPath', 'strRefreshmentPath', 'strComingSoonPath', 'strPreRollPath', 'strSlotOrder', 'i32PlayedPercent', 'strLegacyOwnerUserName'];
             var page = document.querySelector('#SerialMatineeConfigPage');
             var lastStatus = null;
+            var knownUsers = [];
+            var ticked = [];
             function esc(s) { var d = document.createElement('div'); d.textContent = s == null ? '' : String(s); return d.innerHTML; }
+            function norm(id) { return String(id || '').replace(/-/g, '').toLowerCase(); }
+            function selectedUser() { return page.querySelector('#smUserSelect').value; }
             function fillChapters() {
                 var sel = page.querySelector('#smJumpSerial');
                 var chap = page.querySelector('#smJumpChapter');
@@ -63,37 +76,60 @@
                 if (!s) return;
                 s.lstChapters.forEach(function (c) { var o = document.createElement('option'); o.value = c; o.textContent = c; chap.appendChild(o); });
             }
+            function renderUserList() {
+                var box = page.querySelector('#smUserList');
+                if (!knownUsers.length) { box.textContent = 'No users found.'; return; }
+                var html = '';
+                knownUsers.forEach(function (u) {
+                    var id = norm(u.Id);
+                    html += '<div class="checkboxContainer"><label class="emby-checkbox-label"><input type="checkbox" is="emby-checkbox" class="smUserChk" data-id="' + esc(id) + '"' + (ticked.indexOf(id) >= 0 ? ' checked' : '') + ' /><span>' + esc(u.Name) + '</span></label></div>';
+                });
+                box.innerHTML = html;
+            }
             function render(st) {
                 lastStatus = st;
-                page.querySelector('#smStatus').innerHTML = st.strNextSerial ? ('<b>' + esc(st.strNextSerial) + '</b> &middot; ' + esc(st.strNextChapter)) : 'Nothing queued (no serials found).';
-                var sel = page.querySelector('#smJumpSerial');
+                var sel = page.querySelector('#smUserSelect');
                 sel.innerHTML = '';
-                st.lstSerials.forEach(function (s) { var o = document.createElement('option'); o.value = s.strName; o.textContent = s.strName + ' (' + s.u32Chapters + (s.bFinished ? ', finished' : '') + ')'; sel.appendChild(o); });
-                if (st.strNextSerial) sel.value = st.strNextSerial;
+                st.lstUsers.forEach(function (u) { var o = document.createElement('option'); o.value = u.strUserId; o.textContent = u.strUserName; sel.appendChild(o); });
+                if (st.strSelectedUserId) sel.value = st.strSelectedUserId;
+                page.querySelector('#smStatus').innerHTML = st.lstUsers.length
+                    ? (st.strNextSerial ? ('<b>' + esc(st.strNextSerial) + '</b> &middot; ' + esc(st.strNextChapter)) : 'Nothing queued (no serials found).')
+                    : 'Nobody has serials switched on yet. Tick a user above and save.';
+                var js = page.querySelector('#smJumpSerial');
+                js.innerHTML = '';
+                st.lstSerials.forEach(function (s) { var o = document.createElement('option'); o.value = s.strName; o.textContent = s.strName + ' (' + s.u32Chapters + (s.bFinished ? ', finished' : '') + ')'; js.appendChild(o); });
+                if (st.strNextSerial) js.value = st.strNextSerial;
                 fillChapters();
+                page.querySelector('#smAllUsers').innerHTML = st.lstUsers.length ? st.lstUsers.map(function (u) { return esc(u.strUserName) + ' &middot; ' + esc(u.strNextSerial || '(not started)') + ' &middot; ' + esc(u.strNextChapter || ''); }).join('<br>') : 'None';
                 page.querySelector('#smSkipped').innerHTML = st.lstSkipped.length ? st.lstSkipped.map(esc).join('<br>') : 'None';
                 page.querySelector('#smHistory').innerHTML = st.lstHistory.length ? st.lstHistory.map(function (h) { return esc(h.strUtc) + ' &middot; ' + esc(h.strSerial) + ' &middot; ' + esc(h.strChapter) + ' (' + esc(h.strHow) + ', ' + esc(h.strBy) + ')'; }).join('<br>') : 'None yet';
             }
-            function call(method, path) {
-                return ApiClient.ajax({ type: method, url: ApiClient.getUrl('SerialMatinee/' + path), dataType: 'json' }).then(render);
+            function call(method, path, withUser) {
+                var q = withUser && selectedUser() ? (path.indexOf('?') >= 0 ? '&' : '?') + 'userId=' + encodeURIComponent(selectedUser()) : '';
+                return ApiClient.ajax({ type: method, url: ApiClient.getUrl('SerialMatinee/' + path + q), dataType: 'json' }).then(render);
             }
             page.addEventListener('pageshow', function () {
                 Dashboard.showLoadingMsg();
-                ApiClient.getPluginConfiguration(pluginId).then(function (config) {
+                Promise.all([ApiClient.getPluginConfiguration(pluginId), ApiClient.getUsers()]).then(function (res) {
+                    var config = res[0];
+                    knownUsers = (res[1] || []).slice().sort(function (a, b) { return String(a.Name).toLowerCase() < String(b.Name).toLowerCase() ? -1 : 1; });
+                    ticked = (config.lstSerialUserIds || []).map(norm);
                     page.querySelector('#bEnabled').checked = !!config.bEnabled;
                     fields.forEach(function (f) { page.querySelector('#' + f).value = config[f] == null ? '' : config[f]; });
+                    renderUserList();
                     Dashboard.hideLoadingMsg();
                 });
-                call('GET', 'Status');
+                call('GET', 'Status', false);
             });
+            page.querySelector('#smUserSelect').addEventListener('change', function () { call('GET', 'Status', true); });
             page.querySelector('#smJumpSerial').addEventListener('change', fillChapters);
-            page.querySelector('#smRescan').addEventListener('click', function () { call('POST', 'Rescan'); });
-            page.querySelector('#smPrev').addEventListener('click', function () { call('POST', 'Previous'); });
-            page.querySelector('#smSkip').addEventListener('click', function () { call('POST', 'Skip'); });
-            page.querySelector('#smReset').addEventListener('click', function () { if (confirm('Start over from the first serial?')) call('POST', 'Reset'); });
+            page.querySelector('#smRescan').addEventListener('click', function () { call('POST', 'Rescan', true); });
+            page.querySelector('#smPrev').addEventListener('click', function () { call('POST', 'Previous', true); });
+            page.querySelector('#smSkip').addEventListener('click', function () { call('POST', 'Skip', true); });
+            page.querySelector('#smReset').addEventListener('click', function () { if (confirm('Start this user over from the first serial?')) call('POST', 'Reset', true); });
             page.querySelector('#smJump').addEventListener('click', function () {
                 var s = page.querySelector('#smJumpSerial').value; var c = page.querySelector('#smJumpChapter').value;
-                call('POST', 'Jump?serial=' + encodeURIComponent(s) + '&chapter=' + encodeURIComponent(c));
+                call('POST', 'Jump?serial=' + encodeURIComponent(s) + '&chapter=' + encodeURIComponent(c), true);
             });
             page.querySelector('#SerialMatineeConfigForm').addEventListener('submit', function (e) {
                 e.preventDefault();
@@ -101,12 +137,18 @@
                 ApiClient.getPluginConfiguration(pluginId).then(function (config) {
                     config.bEnabled = page.querySelector('#bEnabled').checked;
                     fields.forEach(function (f) { var v = page.querySelector('#' + f).value; config[f] = f === 'i32PlayedPercent' ? parseInt(v || '90', 10) : v; });
-                    ApiClient.updatePluginConfiguration(pluginId, config).then(function (r) { Dashboard.processPluginConfigurationUpdateResult(r); call('POST', 'Rescan'); });
+                    // Keep IDs of users that are not in the list (for example, a user removed from Jellyfin), add the ticked ones.
+                    var listed = knownUsers.map(function (u) { return norm(u.Id); });
+                    var keep = (config.lstSerialUserIds || []).map(norm).filter(function (id) { return listed.indexOf(id) < 0; });
+                    var checked = Array.prototype.map.call(page.querySelectorAll('.smUserChk'), function (c) { return c.checked ? c.getAttribute('data-id') : null; }).filter(Boolean);
+                    config.lstSerialUserIds = keep.concat(checked);
+                    ticked = config.lstSerialUserIds.slice();
+                    ApiClient.updatePluginConfiguration(pluginId, config).then(function (r) { Dashboard.processPluginConfigurationUpdateResult(r); call('POST', 'Rescan', true); });
                 });
                 return false;
             });
         })();
-    </script>
+    <\/script>
 </div>
 </body>
 </html>

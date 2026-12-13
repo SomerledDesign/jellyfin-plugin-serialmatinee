@@ -13,7 +13,7 @@ plugin's configuration folder, so it survives server restarts. It only advances 
 (by default to 90% or beyond), so skipping a chapter, stopping early, or resuming a movie does not use one up. When a
 serial runs out, it moves on to the next serial folder.
 
-Slots can be reordered or left out, and the matinee can be limited to certain users.
+Slots can be reordered or left out, and each user has their own bookmark in the serials (serials are switched on per user).
 
 > Status: early (0.1.x). Built against Jellyfin 12.4; it loads, scans serial folders, and queues the next chapter.
 > Full matinee showings have had limited real-world testing so far. See *Client notes* below.
@@ -84,7 +84,7 @@ The matinee plays only when a movie is started from the beginning. Resuming part
 | Refreshment, Coming Soon, Pre-roll | Optional slot folders or files. No default. |
 | Slot order | Comma list of `refreshment,comingsoon,serial,preroll`. |
 | Chapter counts as played at (%) | Default 90. |
-| Only these users | Comma list of Jellyfin user names. Blank means everyone. |
+| Who gets a serial chapter | A checkbox list of every Jellyfin user. Opt-in: unticked users get no serial chapter but still get the other slots. Each ticked user has their own bookmark. |
 
 There is also a scheduled task, **SerialMatinee: rescan serials**, that re-reads the folders every 12 hours.
 

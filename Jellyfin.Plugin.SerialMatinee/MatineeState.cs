@@ -2,7 +2,10 @@ using System.Collections.Generic;
 
 namespace Jellyfin.Plugin.SerialMatinee;
 
-/// <summary>Persistent, server-wide cursor. Stored by folder and file name so it survives rescans and restarts.</summary>
+/// <summary>
+/// One user's bookmark. Stored by folder and file name so it survives rescans and restarts.
+/// The same shape was the single shared bookmark in 0.1.x (SerialMatinee.state.json), which is why the scan fields are still here.
+/// </summary>
 public class MatineeState
 {
     public int i32Version { get; set; } = 1;
@@ -22,6 +25,23 @@ public class MatineeState
     public List<string> lstSkippedOnLastScan { get; set; } = new();
 
     public List<HistoryEntry> lstHistory { get; set; } = new();
+}
+
+/// <summary>0.1.3 and later: per-user bookmarks, keyed by Jellyfin user ID (32 hex digits). Lives in SerialMatinee.users.json.</summary>
+public class UserStore
+{
+    public int i32Version { get; set; } = 2;
+
+    /// <summary>True once the old shared bookmark has been handed to a user (or there was none to hand over).</summary>
+    public bool bMigrationDone { get; set; }
+
+    public string? strMigratedLegacyTo { get; set; }
+
+    public string? strLastScanUtc { get; set; }
+
+    public List<string> lstSkippedOnLastScan { get; set; } = new();
+
+    public Dictionary<string, MatineeState> dicUsers { get; set; } = new();
 }
 
 public class HistoryEntry
