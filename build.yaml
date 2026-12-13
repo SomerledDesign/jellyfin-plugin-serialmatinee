@@ -1,0 +1,21 @@
+---
+name: "SerialMatinee"
+guid: "5e7a1d2c-9b4f-4c3e-8a61-0d2f6b9c7e15"
+version: "0.1.2.0"
+targetAbi: "12.4.0.0"
+framework: "net10.0"
+owner: "Somerled.Design"
+overview: "Saturday-matinee serials before your movies"
+description: >
+  Plays a classic matinee program before a feature: an optional refreshment
+  bumper, an optional Coming Soon trailer, the next chapter of a serial, and
+  an optional pre-roll. The plugin remembers where each serial left off, even
+  across server restarts, and only moves to the next chapter once the current
+  one has actually been watched. When a serial runs out it moves on to the
+  next serial folder.
+category: "MoviesAndShows"
+artifacts:
+  - "Jellyfin.Plugin.SerialMatinee.dll"
+changelog: >
+  First public release. Built for Jellyfin 12.4. The serials and pre-roll
+  folders no longer have a preset default and must be set on the plugin page.

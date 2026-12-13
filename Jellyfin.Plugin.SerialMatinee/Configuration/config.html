@@ -1,0 +1,112 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <title>SerialMatinee</title>
+</head>
+<body>
+<div id="SerialMatineeConfigPage" data-role="page" class="page type-interior pluginConfigurationPage" data-require="emby-input,emby-button,emby-select,emby-checkbox">
+    <div data-role="content">
+        <div class="content-primary">
+            <h2>SerialMatinee</h2>
+            <p>Before a feature movie: refreshment bumper, coming soon, the next serial chapter, then the pre-roll. Each slot can be a folder (random pick) or one file. Empty or missing slots are skipped. Cinema Mode must be on for the user, and the movie must start from the beginning.</p>
+            <form id="SerialMatineeConfigForm">
+                <div class="checkboxContainer checkboxContainer-withDescription">
+                    <label class="emby-checkbox-label">
+                        <input id="bEnabled" type="checkbox" is="emby-checkbox" />
+                        <span>Enable SerialMatinee</span>
+                    </label>
+                </div>
+                <div class="inputContainer"><label class="inputLabel" for="strSerialsPath">Serials folder</label><input id="strSerialsPath" type="text" is="emby-input" /><div class="fieldDescription">One subfolder per serial (folder-name order), chapter files inside (file-name order). Loose files are skipped.</div></div>
+                <div class="inputContainer"><label class="inputLabel" for="strRefreshmentPath">Refreshment bumper (folder or file)</label><input id="strRefreshmentPath" type="text" is="emby-input" /></div>
+                <div class="inputContainer"><label class="inputLabel" for="strComingSoonPath">Coming Soon (folder or file)</label><input id="strComingSoonPath" type="text" is="emby-input" /></div>
+                <div class="inputContainer"><label class="inputLabel" for="strPreRollPath">Pre-roll (folder or file)</label><input id="strPreRollPath" type="text" is="emby-input" /></div>
+                <div class="inputContainer"><label class="inputLabel" for="strSlotOrder">Slot order</label><input id="strSlotOrder" type="text" is="emby-input" /><div class="fieldDescription">Comma list of: refreshment, comingsoon, serial, preroll</div></div>
+                <div class="inputContainer"><label class="inputLabel" for="i32PlayedPercent">Chapter counts as played at (%)</label><input id="i32PlayedPercent" type="number" min="1" max="100" is="emby-input" /></div>
+                <div class="inputContainer"><label class="inputLabel" for="strAllowedUserNames">Only these users (comma list, blank = everyone)</label><input id="strAllowedUserNames" type="text" is="emby-input" /></div>
+                <button is="emby-button" type="submit" class="raised button-submit block emby-button"><span>Save</span></button>
+            </form>
+            <h3>Now up next</h3>
+            <div id="smStatus">Loading...</div>
+            <div style="margin-top:1em">
+                <button is="emby-button" type="button" class="raised emby-button" id="smRescan">Rescan folder</button>
+                <button is="emby-button" type="button" class="raised emby-button" id="smPrev">Play previous</button>
+                <button is="emby-button" type="button" class="raised emby-button" id="smSkip">Skip to next</button>
+                <button is="emby-button" type="button" class="raised emby-button" id="smReset">Reset to start</button>
+            </div>
+            <div class="inputContainer" style="margin-top:1em">
+                <label class="inputLabel" for="smJumpSerial">Jump to serial</label>
+                <select id="smJumpSerial" is="emby-select"></select>
+                <label class="inputLabel" for="smJumpChapter">chapter</label>
+                <select id="smJumpChapter" is="emby-select"></select>
+                <button is="emby-button" type="button" class="raised emby-button" id="smJump">Jump</button>
+            </div>
+            <h3>Skipped on last scan</h3>
+            <div id="smSkipped"></div>
+            <h3>Recent chapters</h3>
+            <div id="smHistory"></div>
+        </div>
+    </div>
+    <script type="text/javascript">
+        (function () {
+            var pluginId = '5e7a1d2c-9b4f-4c3e-8a61-0d2f6b9c7e15';
+            var fields = ['strSerialsPath', 'strRefreshmentPath', 'strComingSoonPath', 'strPreRollPath', 'strSlotOrder', 'i32PlayedPercent', 'strAllowedUserNames'];
+            var page = document.querySelector('#SerialMatineeConfigPage');
+            var lastStatus = null;
+            function esc(s) { var d = document.createElement('div'); d.textContent = s == null ? '' : String(s); return d.innerHTML; }
+            function fillChapters() {
+                var sel = page.querySelector('#smJumpSerial');
+                var chap = page.querySelector('#smJumpChapter');
+                chap.innerHTML = '';
+                if (!lastStatus) return;
+                var s = lastStatus.lstSerials.filter(function (x) { return x.strName === sel.value; })[0];
+                if (!s) return;
+                s.lstChapters.forEach(function (c) { var o = document.createElement('option'); o.value = c; o.textContent = c; chap.appendChild(o); });
+            }
+            function render(st) {
+                lastStatus = st;
+                page.querySelector('#smStatus').innerHTML = st.strNextSerial ? ('<b>' + esc(st.strNextSerial) + '</b> &middot; ' + esc(st.strNextChapter)) : 'Nothing queued (no serials found).';
+                var sel = page.querySelector('#smJumpSerial');
+                sel.innerHTML = '';
+                st.lstSerials.forEach(function (s) { var o = document.createElement('option'); o.value = s.strName; o.textContent = s.strName + ' (' + s.u32Chapters + (s.bFinished ? ', finished' : '') + ')'; sel.appendChild(o); });
+                if (st.strNextSerial) sel.value = st.strNextSerial;
+                fillChapters();
+                page.querySelector('#smSkipped').innerHTML = st.lstSkipped.length ? st.lstSkipped.map(esc).join('<br>') : 'None';
+                page.querySelector('#smHistory').innerHTML = st.lstHistory.length ? st.lstHistory.map(function (h) { return esc(h.strUtc) + ' &middot; ' + esc(h.strSerial) + ' &middot; ' + esc(h.strChapter) + ' (' + esc(h.strHow) + ', ' + esc(h.strBy) + ')'; }).join('<br>') : 'None yet';
+            }
+            function call(method, path) {
+                return ApiClient.ajax({ type: method, url: ApiClient.getUrl('SerialMatinee/' + path), dataType: 'json' }).then(render);
+            }
+            page.addEventListener('pageshow', function () {
+                Dashboard.showLoadingMsg();
+                ApiClient.getPluginConfiguration(pluginId).then(function (config) {
+                    page.querySelector('#bEnabled').checked = !!config.bEnabled;
+                    fields.forEach(function (f) { page.querySelector('#' + f).value = config[f] == null ? '' : config[f]; });
+                    Dashboard.hideLoadingMsg();
+                });
+                call('GET', 'Status');
+            });
+            page.querySelector('#smJumpSerial').addEventListener('change', fillChapters);
+            page.querySelector('#smRescan').addEventListener('click', function () { call('POST', 'Rescan'); });
+            page.querySelector('#smPrev').addEventListener('click', function () { call('POST', 'Previous'); });
+            page.querySelector('#smSkip').addEventListener('click', function () { call('POST', 'Skip'); });
+            page.querySelector('#smReset').addEventListener('click', function () { if (confirm('Start over from the first serial?')) call('POST', 'Reset'); });
+            page.querySelector('#smJump').addEventListener('click', function () {
+                var s = page.querySelector('#smJumpSerial').value; var c = page.querySelector('#smJumpChapter').value;
+                call('POST', 'Jump?serial=' + encodeURIComponent(s) + '&chapter=' + encodeURIComponent(c));
+            });
+            page.querySelector('#SerialMatineeConfigForm').addEventListener('submit', function (e) {
+                e.preventDefault();
+                Dashboard.showLoadingMsg();
+                ApiClient.getPluginConfiguration(pluginId).then(function (config) {
+                    config.bEnabled = page.querySelector('#bEnabled').checked;
+                    fields.forEach(function (f) { var v = page.querySelector('#' + f).value; config[f] = f === 'i32PlayedPercent' ? parseInt(v || '90', 10) : v; });
+                    ApiClient.updatePluginConfiguration(pluginId, config).then(function (r) { Dashboard.processPluginConfigurationUpdateResult(r); call('POST', 'Rescan'); });
+                });
+                return false;
+            });
+        })();
+    </script>
+</div>
+</body>
+</html>

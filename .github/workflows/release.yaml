@@ -1,0 +1,48 @@
+name: Release
+
+# Push a tag that matches the version in build.yaml, for example: git tag 0.1.2.0 && git push origin 0.1.2.0
+on:
+  push:
+    tags:
+      - '[0-9]+.[0-9]+.[0-9]+.[0-9]+'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Check tag matches build.yaml
+        run: |
+          v=$(grep -E '^version:' build.yaml | sed -E 's/version: *"?([^"]*)"?/\1/')
+          if [ "$v" != "${GITHUB_REF_NAME}" ]; then echo "Tag ${GITHUB_REF_NAME} does not match build.yaml version $v"; exit 1; fi
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Build plugin zip (JPRM)
+        uses: oddstr13/jellyfin-plugin-repository-manager@9497a0a499416cc572ed2e07a391d9f943a37b4d # v1.1.1
+        id: jprm
+        with:
+          dotnet-target: "net10.0"
+
+      - name: Checksums
+        run: |
+          f="${{ steps.jprm.outputs.artifact }}"
+          md5sum "$f" | tee "$f.md5"
+          sha256sum "$f" > "$f.sha256"
+
+      - name: Create GitHub release with the zip attached
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          f="${{ steps.jprm.outputs.artifact }}"
+          gh release create "${GITHUB_REF_NAME}" "$f" "$f.md5" "$f.sha256" \
+            --title "SerialMatinee ${GITHUB_REF_NAME}" \
+            --notes "See CHANGELOG.md. Add the manifest entry for this zip (URL and MD5 are in the job log) to the plugin repository manifest."
