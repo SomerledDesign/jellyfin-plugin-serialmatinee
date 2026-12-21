@@ -33,4 +33,11 @@ public class PluginConfiguration : BasePluginConfiguration
     /// If blank, the user who last played a chapter, or the only user on the server, is used.
     /// </summary>
     public string strLegacyOwnerUserName { get; set; } = string.Empty;
+
+    /// <summary>
+    /// Jellyfin library IDs (the library's ItemId from Library/VirtualFolders, 32 hex digits, no dashes) that never get the
+    /// matinee program. A movie that belongs to one of these libraries gets no refreshment, Coming Soon, serial chapter or
+    /// pre-roll, whoever is watching. Empty means every library is treated as before. Filled in from the plugin page.
+    /// </summary>
+    public List<string> lstExcludedLibraryIds { get; set; } = new();
 }

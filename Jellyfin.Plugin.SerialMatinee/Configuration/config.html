@@ -24,6 +24,9 @@
                 <div class="inputContainer"><label class="inputLabel" for="strSlotOrder">Slot order</label><input id="strSlotOrder" type="text" is="emby-input" /><div class="fieldDescription">Comma list of: refreshment, comingsoon, serial, preroll</div></div>
                 <div class="inputContainer"><label class="inputLabel" for="i32PlayedPercent">Chapter counts as played at (%)</label><input id="i32PlayedPercent" type="number" min="1" max="100" is="emby-input" /></div>
                 <div class="inputContainer"><label class="inputLabel" for="strLegacyOwnerUserName">Inherit the old shared bookmark (user name, only used once)</label><input id="strLegacyOwnerUserName" type="text" is="emby-input" /><div class="fieldDescription">Upgrading from 0.1.x: this user keeps the old shared place. Leave blank to use whoever last played a chapter.</div></div>
+                <h3>Excluded libraries</h3>
+                <p class="fieldDescription">Tick a library to leave it out of the matinee. Movies in a ticked library get no refreshment bumper, Coming Soon, serial chapter or pre-roll, whoever is watching, and no bookmark moves. Libraries left unticked play the matinee program as usual. Every library is listed here, including ones added later.</p>
+                <div id="smLibraryList">Loading libraries...</div>
                 <h3>Who gets a serial chapter</h3>
                 <p class="fieldDescription">Every Jellyfin user is listed here, including ones added later. Tick a user to give them a serial and their own bookmark. Users left unticked still get the other slots (bumper, Coming Soon, pre-roll) but no serial chapter, and their bookmark never moves. A new user starts at the beginning of the serial order when you first tick them.</p>
                 <div id="smUserList">Loading users...</div>
@@ -64,6 +67,8 @@
             var lastStatus = null;
             var knownUsers = [];
             var ticked = [];
+            var knownLibraries = [];
+            var excludedLibraries = [];
             function esc(s) { var d = document.createElement('div'); d.textContent = s == null ? '' : String(s); return d.innerHTML; }
             function norm(id) { return String(id || '').replace(/-/g, '').toLowerCase(); }
             function selectedUser() { return page.querySelector('#smUserSelect').value; }
@@ -83,6 +88,16 @@
                 knownUsers.forEach(function (u) {
                     var id = norm(u.Id);
                     html += '<div class="checkboxContainer"><label class="emby-checkbox-label"><input type="checkbox" is="emby-checkbox" class="smUserChk" data-id="' + esc(id) + '"' + (ticked.indexOf(id) >= 0 ? ' checked' : '') + ' /><span>' + esc(u.Name) + '</span></label></div>';
+                });
+                box.innerHTML = html;
+            }
+            function renderLibraryList() {
+                var box = page.querySelector('#smLibraryList');
+                if (!knownLibraries.length) { box.textContent = 'No libraries found.'; return; }
+                var html = '';
+                knownLibraries.forEach(function (l) {
+                    var id = norm(l.ItemId);
+                    html += '<div class="checkboxContainer"><label class="emby-checkbox-label"><input type="checkbox" is="emby-checkbox" class="smLibraryChk" data-id="' + esc(id) + '"' + (excludedLibraries.indexOf(id) >= 0 ? ' checked' : '') + ' /><span>' + esc(l.Name) + (l.CollectionType ? ' <span class="fieldDescription">(' + esc(l.CollectionType) + ')</span>' : '') + '</span></label></div>';
                 });
                 box.innerHTML = html;
             }
@@ -110,13 +125,16 @@
             }
             page.addEventListener('pageshow', function () {
                 Dashboard.showLoadingMsg();
-                Promise.all([ApiClient.getPluginConfiguration(pluginId), ApiClient.getUsers()]).then(function (res) {
+                Promise.all([ApiClient.getPluginConfiguration(pluginId), ApiClient.getUsers(), ApiClient.getVirtualFolders()]).then(function (res) {
                     var config = res[0];
+                    knownLibraries = (res[2] || []).filter(function (l) { return l.ItemId; }).slice().sort(function (a, b) { return String(a.Name).toLowerCase() < String(b.Name).toLowerCase() ? -1 : 1; });
+                    excludedLibraries = (config.lstExcludedLibraryIds || []).map(norm);
                     knownUsers = (res[1] || []).slice().sort(function (a, b) { return String(a.Name).toLowerCase() < String(b.Name).toLowerCase() ? -1 : 1; });
                     ticked = (config.lstSerialUserIds || []).map(norm);
                     page.querySelector('#bEnabled').checked = !!config.bEnabled;
                     fields.forEach(function (f) { page.querySelector('#' + f).value = config[f] == null ? '' : config[f]; });
                     renderUserList();
+                    renderLibraryList();
                     Dashboard.hideLoadingMsg();
                 });
                 call('GET', 'Status', false);
@@ -143,6 +161,12 @@
                     var checked = Array.prototype.map.call(page.querySelectorAll('.smUserChk'), function (c) { return c.checked ? c.getAttribute('data-id') : null; }).filter(Boolean);
                     config.lstSerialUserIds = keep.concat(checked);
                     ticked = config.lstSerialUserIds.slice();
+                    // Same for libraries: keep IDs of libraries that are not listed any more, add the ticked ones.
+                    var listedLibraries = knownLibraries.map(function (l) { return norm(l.ItemId); });
+                    var keepLibraries = (config.lstExcludedLibraryIds || []).map(norm).filter(function (id) { return listedLibraries.indexOf(id) < 0; });
+                    var checkedLibraries = Array.prototype.map.call(page.querySelectorAll('.smLibraryChk'), function (c) { return c.checked ? c.getAttribute('data-id') : null; }).filter(Boolean);
+                    config.lstExcludedLibraryIds = keepLibraries.concat(checkedLibraries);
+                    excludedLibraries = config.lstExcludedLibraryIds.slice();
                     ApiClient.updatePluginConfiguration(pluginId, config).then(function (r) { Dashboard.processPluginConfigurationUpdateResult(r); call('POST', 'Rescan', true); });
                 });
                 return false;

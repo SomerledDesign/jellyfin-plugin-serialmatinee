@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.4.0
+
+- New **Excluded libraries** checkbox list on the plugin page, listing every Jellyfin library. Movies in a ticked library get no matinee program at all: no refreshment bumper, Coming Soon, serial chapter or pre-roll, and no bookmark moves.
+- The list starts empty, so upgrading from 0.1.x changes nothing until a library is ticked. The choice is stored by library ID (`lstExcludedLibraryIds`).
+
 ## 0.1.3.1
 
 - Added the plugin image (the cliffhanger hero poster) shown on Dashboard > Plugins. Future zips carry thumb.jpg and set "imagePath" in meta.json.

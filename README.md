@@ -85,6 +85,7 @@ The matinee plays only when a movie is started from the beginning. Resuming part
 | Slot order | Comma list of `refreshment,comingsoon,serial,preroll`. |
 | Chapter counts as played at (%) | Default 90. |
 | Who gets a serial chapter | A checkbox list of every Jellyfin user. Opt-in: unticked users get no serial chapter but still get the other slots. Each ticked user has their own bookmark. |
+| Excluded libraries | A checkbox list of every Jellyfin library. Movies in a ticked library get no matinee program (no bumper, Coming Soon, serial chapter or pre-roll). Empty by default. |
 
 There is also a scheduled task, **SerialMatinee: rescan serials**, that re-reads the folders every 12 hours.
 

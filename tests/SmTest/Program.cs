@@ -21,6 +21,11 @@ public class Fake<T> : DispatchProxy where T : class
         var rt = m!.ReturnType;
         if (m.Name == "GetNewItemId") { using var md5 = System.Security.Cryptography.MD5.Create(); return new Guid(md5.ComputeHash(System.Text.Encoding.UTF8.GetBytes((string)a![0]!))); }
         if (typeof(T) == typeof(IUserManager) && Handler is not null) return Handler(m, a);
+        if (typeof(T) == typeof(ILibraryManager) && m.Name == "GetCollectionFolders")
+        {
+            var item = (BaseItem)a![0]!;
+            return Program.dicLibraries.TryGetValue(item.Name, out var lib) ? new List<Folder> { lib } : new List<Folder>();
+        }
         if (rt == typeof(string)) return "/tmp/smtest/cfg";
         if (rt == typeof(void)) return null;
         return rt.IsValueType ? Activator.CreateInstance(rt) : null;
@@ -35,6 +40,7 @@ public static class Program
     static ILoggerFactory lf = null!;
     const string strRoot = "/tmp/smtest/Serials";
     const string strCfg = "/tmp/smtest/cfg";
+    public static Dictionary<string, Folder> dicLibraries = new();
 
     static User MakeUser(string strName)
     {
@@ -56,15 +62,28 @@ public static class Program
         return new MatineeService(Fake<ILibraryManager>.Make(), Fake<ISessionManager>.Make(), Fake<IProviderManager>.Make(), Fake<IUserManager>.Make(), Fake<IFileSystem>.Make(), lf.CreateLogger<MatineeService>());
     }
 
-    static void SetConfig(IEnumerable<User> enabled, string strOwner = "", string strPre = "")
+    static void SetConfig(IEnumerable<User> enabled, string strOwner = "", string strPre = "", IEnumerable<string>? excludedLibraries = null)
     {
         Plugin.Instance!.UpdateConfiguration(new PluginConfiguration
         {
             strSerialsPath = strRoot,
             strPreRollPath = strPre,
             strLegacyOwnerUserName = strOwner,
-            lstSerialUserIds = enabled.Select(u => u.Id.ToString("N")).ToList()
+            lstSerialUserIds = enabled.Select(u => u.Id.ToString("N")).ToList(),
+            lstExcludedLibraryIds = (excludedLibraries ?? Array.Empty<string>()).ToList()
         });
+    }
+
+    static Folder MakeLibrary(string strName)
+    {
+        var lib = new CollectionFolder { Name = strName, Id = Guid.NewGuid() };
+        return lib;
+    }
+
+    static List<string> ProgramForItem(User user, string strName)
+    {
+        var movie = new Movie { Name = strName };
+        return svc.GetProgram(movie, user).Select(i => Path.GetFileName(i.Path)).ToList();
     }
 
     static dynamic Status(User? u = null) => svc.GetStatus(u?.Id);
@@ -224,6 +243,35 @@ public static class Program
         svc = NewService(); svc.StartAsync(CancellationToken.None).Wait(); svc.Rescan("fresh");
         ExpectTrue("fresh install: nobody is ticked", Plugin.Instance!.Configuration.lstSerialUserIds.Count == 0);
         Expect("fresh install: user not enabled", Cur(F), "(not enabled)");
+
+        // ---- 8. excluded libraries (0.1.4.0) ----
+        Setup();
+        var E = MakeUser("erin");
+        var libMovies = MakeLibrary("Movies"); var libEdu = MakeLibrary("Edumication");
+        dicLibraries["Feature"] = libMovies; dicLibraries["Lesson"] = libEdu;
+        SetConfig(new[] { E }, strPre: "/tmp/smtest/preroll.mp4");
+        svc = NewService(); svc.Rescan("libraries");
+        ExpectTrue("default config has an empty excluded-library list", Plugin.Instance!.Configuration.lstExcludedLibraryIds.Count == 0);
+        var progMoviesDefault = ProgramForItem(E, "Feature");
+        var progEduDefault = ProgramForItem(E, "Lesson");
+        ExpectTrue("empty exclusion list: Movies item gets serial chapter then pre-roll", progMoviesDefault.SequenceEqual(new[] { "Chapter 1 - x.mkv", "preroll.mp4" }));
+        ExpectTrue("empty exclusion list: Edumication item gets the same program as before", progEduDefault.SequenceEqual(progMoviesDefault));
+
+        SetConfig(new[] { E }, strPre: "/tmp/smtest/preroll.mp4", excludedLibraries: new[] { libEdu.Id.ToString("N") });
+        ExpectTrue("excluded library: Edumication item gets no program", ProgramForItem(E, "Lesson").Count == 0);
+        ExpectTrue("non-excluded library: Movies item still gets serial chapter then pre-roll", ProgramForItem(E, "Feature").SequenceEqual(progMoviesDefault));
+        Expect("excluded library does not move the bookmark", Cur(E), "01 Flash Gordon / Chapter 1 - x.mkv");
+        ExpectTrue("item with no library found is not excluded", ProgramForItem(E, "Orphan").SequenceEqual(progMoviesDefault));
+
+        SetConfig(new[] { E }, strPre: "/tmp/smtest/preroll.mp4", excludedLibraries: new[] { libEdu.Id.ToString("D").ToUpperInvariant() });
+        ExpectTrue("excluded library ID saved with dashes and upper case still matches", ProgramForItem(E, "Lesson").Count == 0);
+
+        SetConfig(new[] { E }, strPre: "/tmp/smtest/preroll.mp4", excludedLibraries: new[] { libMovies.Id.ToString("N"), libEdu.Id.ToString("N") });
+        ExpectTrue("two excluded libraries: Movies item gets no program", ProgramForItem(E, "Feature").Count == 0);
+        ExpectTrue("two excluded libraries: Edumication item gets no program", ProgramForItem(E, "Lesson").Count == 0);
+
+        SetConfig(new[] { E }, strPre: "/tmp/smtest/preroll.mp4");
+        ExpectTrue("clearing the exclusion list restores the program for Edumication", ProgramForItem(E, "Lesson").SequenceEqual(progEduDefault));
 
         Console.WriteLine(i32Fail == 0 ? "ALL PASS" : i32Fail + " FAILED");
         if (i32Fail != 0) Environment.Exit(1);

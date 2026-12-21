@@ -585,6 +585,43 @@ public sealed class MatineeService : IHostedService
         }
     }
 
+    /// <summary>
+    /// Returns the name of the excluded library the item belongs to, or null when none of its libraries is excluded.
+    /// Library IDs are compared without dashes and case-insensitively, so IDs saved in either form match.
+    /// </summary>
+    private string? ExcludedLibraryName(BaseItem item, PluginConfiguration cfg)
+    {
+        if (cfg.lstExcludedLibraryIds is null || cfg.lstExcludedLibraryIds.Count == 0)
+        {
+            return null;
+        }
+
+        var hsExcluded = new HashSet<string>(cfg.lstExcludedLibraryIds.Where(id => !string.IsNullOrWhiteSpace(id)).Select(NormalizeId), StringComparer.Ordinal);
+        if (hsExcluded.Count == 0)
+        {
+            return null;
+        }
+
+        try
+        {
+            foreach (var folder in _libraryManager.GetCollectionFolders(item) ?? new List<MediaBrowser.Controller.Entities.Folder>())
+            {
+                if (hsExcluded.Contains(folder.Id.ToString("N")))
+                {
+                    return folder.Name;
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "SerialMatinee: could not find the library of {Movie}; treating it as not excluded", item.Name);
+        }
+
+        return null;
+    }
+
+    private static string NormalizeId(string strId) => strId.Replace("-", string.Empty, StringComparison.Ordinal).Trim().ToLowerInvariant();
+
     // ---------- program ----------
 
     public IEnumerable<IntroInfo> GetProgram(BaseItem item, User user)
@@ -592,6 +629,13 @@ public sealed class MatineeService : IHostedService
         var cfg = Config;
         if (!cfg.bEnabled || item is not Movie)
         {
+            return Enumerable.Empty<IntroInfo>();
+        }
+
+        string? strExcludedLibrary = ExcludedLibraryName(item, cfg);
+        if (strExcludedLibrary is not null)
+        {
+            _logger.LogInformation("SerialMatinee: no program for {Movie} ({User}); library {Library} is excluded", item.Name, user.Username, strExcludedLibrary);
             return Enumerable.Empty<IntroInfo>();
         }
 
