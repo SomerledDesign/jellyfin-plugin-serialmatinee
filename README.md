@@ -15,6 +15,8 @@ serial runs out, it moves on to the next serial folder.
 
 Slots can be reordered or left out, and each user has their own bookmark in the serials (serials are switched on per user).
 
+More from Somerled Design, including electronics kits, at [shop.somerled.design](https://shop.somerled.design).
+
 > Status: early (0.1.x). Built against Jellyfin 12.4; it loads, scans serial folders, and queues the next chapter.
 > Full matinee showings have had limited real-world testing so far. See *Client notes* below.
 
